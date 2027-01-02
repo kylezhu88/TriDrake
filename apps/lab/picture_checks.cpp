@@ -83,7 +83,7 @@ struct Keys {
             keys[k].resize(size_t(n) * N_KV_HEAD * HEAD_DIM);
             for (int p = 0; p < n; ++p)
                 for (int g = 0; g < N_KV_HEAD; ++g)
-                    row8_to_float(e.cache.key(a, g, p), &keys[k][(size_t(p) * N_KV_HEAD + g) * HEAD_DIM]);
+                    e.cache.read(a, g, p, false, &keys[k][(size_t(p) * N_KV_HEAD + g) * HEAD_DIM]);
             const f16* const from = e.index_pool + size_t(a) * (e.ctx / BLOCK + 1) * Engine::DIM;
             index[k].assign(from, from + size_t(n / BLOCK) * Engine::DIM);
         }

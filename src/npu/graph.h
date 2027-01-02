@@ -9,6 +9,8 @@
 
 namespace tridrake {
 
+class GpuAttn;
+
 class NpuGraph : public LayerGraph {
 public:
     // The library wants room for a whole convolution in the NPU's 8 MB of fast memory, even where it then works piece by piece. That ends at
@@ -19,6 +21,10 @@ public:
         : LayerGraph(npu, weights, state, max_tokens) {}
 
     ~NpuGraph() override;
+
+    // Attention of the sparse layers on the GPU (gpu/attn.h): the NPU hands the mixed stream over and takes the result
+    // back. nullptr: the NPU computes it.
+    GpuAttn* gpu = nullptr;
 
     // From this many cached tokens on, sparse attention fetches only the blocks that were picked. Before that it is as quick to go over
     // the whole cache with a mask. Fetching needs the CPU in between, which cuts the batch into one graph per sparse layer. A cache outside
@@ -39,6 +45,7 @@ private:
     void store(int sparse_layer, ggml_tensor* keys, ggml_tensor* values) override;
     bool before_attention(std::initializer_list<ggml_tensor**> live) override;
     ggml_tensor* attend(ggml_tensor* queries, ggml_tensor* mask, int l, int first) override;
+    ggml_tensor* elsewhere(Mix& m, ggml_tensor*& streams, int l, int first) override;
     std::vector<int> largest() const override;
     void measured() override;
     void fill_inputs() override;

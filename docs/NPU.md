@@ -261,3 +261,49 @@ Sometimes a batch takes 10 to 35 s instead of 2 to 4. **The cause of most of the
 - **Rounding.** The same operators in another order can give slightly different numbers. The measure is perplexity, not equal bits.
 - **Round trips.** Ten per batch are cheap if the NPU stays awake in between. To be measured in step 3 before more is built on it.
 - **A long read and a face check at the same time.** It costs time, see the stalls above. An abort of the NPU, and then a restart of Windows, has not happened but is possible.
+
+## The sparse layers' attention on the GPU (--gpu-attn)
+
+With `--gpu-attn` (it implies `--npu-cpu`) the attention of the ten sparse layers runs on the GPU, and their cache
+(q8_0 keys and values, f16 index) lives in the GPU's memory, which the CPU sees too. The NPU keeps the dense weights and
+the DeltaNet layers, the CPU the routed experts; the NPU's own state holds no cache.
+
+`GpuAttn` (src/gpu/attn.cpp) loads the sparse layers' `attn_*` and `indexer.*` weights and runs one layer's
+attention as a graph (`LayerGraph::attention_only`); `NpuGraph::elsewhere` cuts the NPU graph at the layer and
+hands the mixed stream over in the carried memory. The reader's `DeviceState` points at the GPU cache, so
+`hand_over()` and the writer find keys, values and index where they expect them.
+
+Measured on the 35B, `--check` (4096 tokens read):
+
+| | --npu-cpu | --npu-cpu --gpu-attn |
+|---|---:|---:|
+| read, ctx 4608 | 856 t/s | 757 t/s |
+| read, ctx 131072 | | 673 t/s |
+| read, ctx 262144 | | 560 t/s |
+| perplexity against the CPU | −1.8 ± 1.9 % | −1.4 ± 1.8 % |
+
+At 70,000 tokens the read is 423 t/s against the NPU's own attention's 555 t/s: below the point where the NPU's
+window or RAM runs out, the NPU is faster and `--gpu-attn` only adds the per-layer hand-over. Lab `nll` at 8192
+tokens: +0.84 % (error bar 0.83 %) with `--gpu-attn`, +1.01 % (0.86 %) without.
+
+A Q4_0 cache (`--gpu-attn-q4`, or taken by itself when Q8_0 would leave less than 3 GiB free): keys and values are
+5,760 bytes a token instead of 10,880, the GPU flash-attn kernel reads them with `KV4`
+(third_party/patches/llama-gpu-kv4.patch, checked against the CPU: max |diff| 0.05, the stock q4_0 kernel the
+same). `DeviceState::cache_type` carries the type.
+
+The writer reads that cache in place: `KvCache` carries a `q4` flag and its own Q4_0 arithmetic (`math/attend4.h`:
+`dot_row4`, `add_row4`, `row4_to_float`, `q40`), and `SplitPart::cache_lendable()` lets `GraphReader::lends_cache()`
+hand the GPU's memory to the engine, so there is one cache and no copy at hand-over. `widen_cache` and
+`narrow_cache` remain for a Q4_0 cache that cannot be lent.
+
+Measured with `--gpu-attn-q4` at 70,000 tokens: 564 t/s read against 423 t/s with Q8_0 (half the bytes for K and
+V), writing 35.7 t/s with drafts, hand-over 8 ms; lab `nll` at 8192 tokens +1.01 % (error bar 0.86 %) against
++0.84 % (0.83 %) with Q8_0; `--check` at 393,216 tokens: −1.0 ± 1.7 % against the CPU's own read of the same
+Q4_0 cache (its perplexity 4.193 against 4.244 in Q8_0: the Q4_0 cache costs about 1 %). At short contexts the
+Q4_0 read is slower (369 t/s against 759 t/s at 4,608 tokens).
+
+What fits on this 32 GB machine, measured with `--check --npu-cpu --gpu-attn-q4`: 507,904 tokens (496K) pass,
+with 2.1 GiB free after opening the reader and 4.5 GiB of graphics memory in use; 524,288 (512K) fail, 1.9 GiB
+free, "memory is running low" during the read. At 1M the reader leaves 0.2 GiB free and 7.7 GiB in use. The
+ceiling is the machine's RAM: the model takes 20.1 GB, the Q4_0 cache 6.4 KB a token, and TriDrake wants 1.5
+GiB free while it reads.

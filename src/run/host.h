@@ -34,6 +34,10 @@ struct HostOptions {
     // With ON_BOTH and gpu_writes the cache begins with so many tokens and grows when it is full, up to `context`. So the NPU has more layers as long as
     // a conversation is short.
     int first_rows = 32768;
+    // With ON_NPU_AND_CPU: the attention of the sparse layers on the GPU, with their cache in its memory. Lets a text be
+    // as long as the GPU's memory allows rather than the NPU's window (--gpu-attn).
+    bool gpu_attention = false;
+    bool gpu_attn_q4 = false; // Q4_0 keys and values in the GPU's cache (--gpu-attn-q4); otherwise when Q8_0 would not fit
     bool own_graph = true; // on the NPU: with our own graph, not llama.cpp's
     bool reader_optional =
         false; // if the reader cannot be used, go on with less: the NPU without the GPU, or the CPU alone

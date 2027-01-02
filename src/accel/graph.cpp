@@ -465,7 +465,13 @@ bool LayerGraph::mixer(ggml_tensor*& x, const Batch& b, int l, bool last) {
     }
     // the last layer only has to fill the cache, except for the tokens whose logits are wanted
     const int first = last ? n - b.logits : 0;
-    ggml_tensor* y = is_sparse(l) ? attention(m, x, l, first) : deltanet(m.x, l);
+    ggml_tensor* y = nullptr;
+    if (is_sparse(l)) {
+        y = elsewhere(m, x, l, first); // nullptr: this processor computes it below
+        if (!y && err.empty()) y = attention(m, x, l, first);
+    } else {
+        y = deltanet(m.x, l);
+    }
     if (!y) return false;
     if (first) {
         std::vector<int> rows(b.logits);
@@ -505,6 +511,28 @@ const char* LayerGraph::run(const Batch& b) {
     n = b.n;
     finish();
     build_ms = now_ms() - t0 - run_ms - pick_ms;
+    return err.empty() ? nullptr : err.c_str();
+}
+
+// One sparse layer's attention alone: the mixed stream in, the layer's attention output out.
+const char* LayerGraph::attention_only(int l, const float* mixed, int tokens, int at,
+                                       const std::shared_ptr<const Positions>& there, float* out) {
+    Batch b;
+    b.from = l;
+    b.to = l + 1;
+    b.pos = at;
+    b.n = tokens;
+    b.where = there;
+    if (const char* s = start(b)) return s;
+    Mix m{input(GGML_TYPE_F32, N_EMBD, n, mixed), nullptr};
+    ggml_tensor* streams = nullptr;
+    ggml_tensor* y = attention(m, streams, l, 0);
+    if (!y) return err.empty() ? "the attention graph failed" : err.c_str();
+    add(y); // keep() does not add it without taps
+    ggml_set_output(y);
+    out_streams = y;
+    streams_to = out;
+    finish();
     return err.empty() ? nullptr : err.c_str();
 }
 

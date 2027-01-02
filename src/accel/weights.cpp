@@ -220,6 +220,17 @@ const char* DeviceWeights::load(const Model& M, const Device& device, int from, 
     return nullptr;
 }
 
+const char* DeviceWeights::load_attention(const Model& M, const Device& device, int layer) {
+    std::vector<std::string> names = names_of(M, layer);
+    std::erase_if(names, [](const std::string& name) {
+        const auto first = name.find('.');
+        const auto second = name.find('.', first + 1);
+        const auto part = name.substr(second + 1); // after "blk.<l>."
+        return part.rfind("attn_", 0) != 0 && part.rfind("indexer.", 0) != 0;
+    });
+    return load(M, device, names, layer, 0);
+}
+
 const char* DeviceWeights::borrow(const Model& M, const Device& device, const DeviceWeights& owner, int from, int to) {
     for (int l = from; l < to; ++l) {
         for (const Part& theirs : owner.parts) {

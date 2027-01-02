@@ -3,6 +3,7 @@
 #include "npu/graph.h"
 #include "npu_jobs.h"
 #include "run/host.h"
+#include <algorithm>
 #include <atomic>
 #include <exception>
 
@@ -155,6 +156,11 @@ static int run(const std::vector<std::string>& a) {
     HostOptions o = HostOptions::from_env();
     if (job == "npu") o.read = HostOptions::ON_NPU;
     if (job == "split") o.read = HostOptions::ON_NPU_AND_CPU;
+    std::vector<std::string> jobs(a.begin() + 1, a.end());
+    if (const auto flag = std::find(jobs.begin(), jobs.end(), "--gpu-attn"); flag != jobs.end()) {
+        o.gpu_attention = true;
+        jobs.erase(flag);
+    }
     if (job == "gpu") o.read = HostOptions::ON_GPU;
     if (job == "both") o.read = HostOptions::ON_BOTH;
     if (job == "recurrence") return recurrence();
@@ -208,7 +214,7 @@ static int run(const std::vector<std::string>& a) {
     if (job == "saved") return saved(db, arg(1), arg(2).empty() ? "out" : arg(2));
     if (job == "draft") return draft(db, arg(1), atoi(arg(2).c_str()), a.size() > 3 ? a[3] : "4/0.4/32768");
     if (job == "versus") return versus(db, arg(1), arg(2), arg(3));
-    if (host.reader) return npu_jobs({db, *host.reader, born}, {a.begin() + 1, a.end()});
+    if (host.reader) return npu_jobs({db, *host.reader, born}, jobs);
     printf("unknown job %s\n%s", job.c_str(), USAGE);
     return 1;
 }

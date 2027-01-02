@@ -144,7 +144,7 @@ bool LlamaReader::give(Engine& e, Drafter* d) {
 
     if (!e.cache.uses(cache.k[0])) {
         if (e.cache_moves) e.cache_moves();
-        e.cache.attach(cache.k, cache.v, cache.rows);
+        e.cache.attach(cache.k, cache.v, cache.rows, false); // llama.cpp's cache is Q8_0
         e.wrote_from = INT_MAX; // what it wrote before went into its own memory
         user = &e;
     }

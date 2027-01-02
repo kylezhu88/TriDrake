@@ -40,8 +40,8 @@ Result result(const Engine& e, int n) {
     for (int a = 0; a < N_SPARSE; ++a)
         for (int p = 0; p < n; ++p)
             for (int g = 0; g < N_KV_HEAD; ++g, k += HEAD_DIM, v += HEAD_DIM) {
-                row8_to_float(e.cache.key(a, g, p), k);
-                row8_to_float(e.cache.value(a, g, p), v);
+                e.cache.read(a, g, p, false, k);
+                e.cache.read(a, g, p, true, v);
             }
     r.state.assign(e.delta_state.p, e.delta_state + e.delta_state.n);
     // the reader fills in only the last three tokens of the ring

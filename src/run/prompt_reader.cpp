@@ -29,9 +29,9 @@ double PromptReader::reader_cost(const std::vector<int>& all) const {
 static Shelf::Rows rows_of(Engine& e) {
     static constexpr size_t KEY = Engine::DIM * sizeof(f16); // of a finished block
     static_assert(Shelf::STEP % BLOCK == 0);
-    return {[](int from, int to) {
+    return {[&e](int from, int to) {
                 return N_SPARSE *
-                       (2 * size_t(to - from) * KvCache::ROW_BYTES + size_t(to / BLOCK - from / BLOCK) * KEY);
+                       (2 * size_t(to - from) * e.cache.row_bytes() + size_t(to / BLOCK - from / BLOCK) * KEY);
             },
             [&e](int from, int to, uint8_t* data, bool back) {
                 if (back) e.reach(to);
@@ -41,8 +41,8 @@ static Shelf::Rows rows_of(Engine& e) {
                     data += bytes;
                 };
                 for (int a = 0; a < N_SPARSE; ++a) {
-                    piece(e.cache.key(a, 0, from), size_t(to - from) * KvCache::ROW_BYTES);
-                    piece(e.cache.value(a, 0, from), size_t(to - from) * KvCache::ROW_BYTES);
+                    piece(e.cache.key(a, 0, from), size_t(to - from) * e.cache.row_bytes());
+                    piece(e.cache.value(a, 0, from), size_t(to - from) * e.cache.row_bytes());
                     piece(e.index_pool + (size_t(a) * (e.ctx / BLOCK + 1) + from / BLOCK) * Engine::DIM,
                           size_t(to / BLOCK - from / BLOCK) * KEY);
                 }

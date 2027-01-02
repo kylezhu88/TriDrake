@@ -1,4 +1,5 @@
 #include "npu/graph.h"
+#include "gpu/attn.h"
 #include "base/clock.h"
 #include <algorithm>
 #include <atomic>
@@ -94,6 +95,25 @@ ggml_tensor* NpuGraph::attend(ggml_tensor* queries, ggml_tensor* mask, int l, in
     return gathers() ? attend_to_picks(queries, l, first) : LayerGraph::attend(queries, mask, l, first);
 }
 
+// The sparse layer's attention is computed on the GPU: the graph is cut with the mixed stream copied into the memory
+// that outlives it, the GPU reads it there and writes the result behind it, and the next graph goes on with that.
+ggml_tensor* NpuGraph::elsewhere(Mix& m, ggml_tensor*& streams, int l, int first) {
+    if (!gpu) return nullptr;
+    if (!cut({&streams, &m.inject, &m.x})) return nullptr;
+    const size_t at = carry_bytes() - size_t(N_EMBD) * max_tokens * sizeof(float);
+    if (!carried) {
+        carried = ggml_new_tensor_1d(c, GGML_TYPE_F32, carry_bytes() / sizeof(float));
+        ggml_backend_tensor_alloc(carry, carried, ggml_backend_buffer_get_base(carry));
+    }
+    ggml_tensor* y = ggml_view_2d(c, carried, N_EMBD, n, size_t(N_EMBD) * sizeof(float), at);
+    if (is_measuring()) return first ? ggml_view_2d(c, y, N_EMBD, n - first, y->nb[1], first * y->nb[1]) : y; // nothing runs yet
+    if (const char* s = gpu->run(l, (const float*) m.x->data, n, pos, where, (float*) y->data)) {
+        if (err.empty()) err = s;
+        return nullptr;
+    }
+    return first ? ggml_view_2d(c, y, N_EMBD, n - first, y->nb[1], first * y->nb[1]) : y;
+}
+
 // Every group of queries scores all finished blocks and picks its best. The score table of the whole batch at once would be large and slow.
 void NpuGraph::pick(ggml_tensor* queries, int l, int first) {
     constexpr int DIM = DeviceState::DIM;
@@ -172,7 +192,10 @@ ggml_tensor* NpuGraph::attend_to_picks(ggml_tensor* queries, int l, int first) {
 // Memory that outlives a graph: the streams, how the layer's output is shared among them, queries with gates, and the attention's result.
 size_t NpuGraph::carry_bytes() const {
     const size_t row = N_EMBD * N_STREAM + 32 + 2 * N_Q_HEAD * HEAD_DIM + N_Q_HEAD * HEAD_DIM;
-    return ever_gathers() ? row * max_tokens * sizeof(float) : 0;
+    // the tensors a cut hands on, and with the GPU attention the result it writes behind them
+    const size_t live = (ever_gathers() || gpu) ? row * max_tokens * sizeof(float) : 0;
+    const size_t y = gpu ? size_t(N_EMBD) * max_tokens * sizeof(float) : 0;
+    return live + y;
 }
 
 // Always a view: the library sizes a plain tensor of several rows as if it were stored in tiles, and streams four rows high count

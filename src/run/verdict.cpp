@@ -68,19 +68,25 @@ bool results(std::string& to, const char* task, const std::string& who, const st
     return fine;
 }
 
+// the GPU's attention of the sparse layers, inside the NPU-and-CPU reader, did the work of the read
+bool gpu_attention_ran(const Findings& f) {
+    return f.gpu_attention && (f.read_finished & F::NPU) && !(f.left_out & F::NPU);
+}
+
 // what this start never tries
 std::string not_tested(const Findings& f) {
     const int readers = f.reads & ~f.left_out, writers = f.writes & ~f.left_out;
+    const bool gpu_attention = gpu_attention_ran(f);
     std::string s;
     auto add = [&](const char* what, int device) {
         s += std::format("{}{}{}", s.empty() ? "" : ", ", what, f.left_out & device ? " (no room)" : "");
     };
     if (!(readers & F::NPU)) add("the NPU", F::NPU);
-    if (!((readers | writers) & F::GPU))
+    if (!((readers | writers) & F::GPU) && !gpu_attention)
         add("the GPU", F::GPU);
-    else if (!(writers & F::GPU))
+    else if (!(writers & F::GPU) && !gpu_attention)
         add("writing on the GPU", 0);
-    else if (!(readers & F::GPU))
+    else if (!(readers & F::GPU) && !gpu_attention)
         add("reading on the GPU", 0);
     return s;
 }
@@ -96,6 +102,8 @@ Verdict judge(const Findings& f) {
     };
     const bool wrote = f.passes > 0 && f.gpu_passes == f.passes && !f.gpu_failures;
     expect(devices(v.lines, "reading", f.reads, f.left_out, f.read_started, f.read_finished, ""));
+    if (gpu_attention_ran(f))
+        v.lines += "The GPU computed the attention of the sparse layers while the NPU and CPU read\n";
     expect(devices(v.lines, "writing", f.writes, f.left_out, f.write_started, wrote ? F::GPU : 0,
                    std::format(" ({} of {} passes)", f.gpu_passes, f.passes)));
     if (f.draft_failures) {

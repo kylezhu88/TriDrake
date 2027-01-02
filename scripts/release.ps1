@@ -69,6 +69,8 @@ Invoke-Tool 'configure OpenCL' { cmake -S $loader -B "$loader\build" -G Ninja -D
 Invoke-Tool 'build OpenCL' { cmake --build "$loader\build" --target OpenCL }
 $opencl = Get-ChildItem "$loader\build" -Recurse -Filter OpenCL.lib | Select-Object -First 1
 $source2 = Get-Source newer $Newer 'llama-gpu-long.patch'
+Invoke-Tool 'patch the indexer' { git -C $source2 apply --whitespace=nowarn "$root\third_party\patches\llama-gpu-indexer.patch" }
+Invoke-Tool 'patch Q4_0 keys and values' { git -C $source2 apply --whitespace=nowarn "$root\third_party\patches\llama-gpu-kv4.patch" }
 $gpu = "$source2\build"
 $same2 = $same | ForEach-Object { $_.Replace($source, $source2) }
 Invoke-Tool 'configure the GPU library' { cmake -S $source2 -B $gpu @same2 -DGGML_NATIVE=OFF -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_TARGET_VERSION=300 -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_MTMD=OFF "-DOpenCL_INCLUDE_DIR=$headers" "-DOpenCL_LIBRARY=$($opencl.FullName)" }

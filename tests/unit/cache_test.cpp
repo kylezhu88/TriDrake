@@ -74,7 +74,7 @@ TEST(cache_layout_is_that_of_llama_cpp) {
         v[a] = &memory[size_t(10 + a) * 512 * 544];
     }
     CHECK(!c.uses(k[0]));
-    c.attach(k, v, 512);
+    c.attach(k, v, 512, false);
     CHECK(c.uses(k[0]) && c.rows() == 512);
     const auto x = normal(HEAD_DIM, 8), y = normal(HEAD_DIM, 9);
     c.write(4, 1, 300, x.data(), y.data());
@@ -93,7 +93,7 @@ TEST(a_cache_leaves_borrowed_memory_with_its_rows) {
     }
     KvCache c;
     c.allocate(1024);
-    c.attach(k, v, 256);
+    c.attach(k, v, 256, false);
     c.leave(1024);
     CHECK(!c.uses(k[0]) && c.rows() == 1024);
     for (int a = 0; a < N_SPARSE; ++a)
@@ -101,4 +101,54 @@ TEST(a_cache_leaves_borrowed_memory_with_its_rows) {
     c.value(9, 1, 1023)[271] = 1; // its own memory reaches this far
     c.leave(2048);                // and from there into a longer one
     CHECK(c.rows() == 2048 && c.value(9, 1, 1023)[271] == 1 && !memcmp(c.key(4, 0, 0), k[4], 256 * 544));
+}
+
+// Q4_0 rows: the product with a 16-bit query is nearly exact against the stored floats, and adding rows matches them
+TEST(q4_rows_dot_and_add_match_their_floats) {
+    uint8_t row[ATTEND4_BYTES];
+    double worst_dot = 0, worst_add = 0;
+    for (int p = 0; p < 100; ++p) {
+        const auto k = normal(HEAD_DIM, p), q = normal(HEAD_DIM, 2000 + p, 3);
+        q40(k.data(), row, HEAD_DIM);
+        float stored[HEAD_DIM];
+        row4_to_float(row, stored);
+        Query16 query;
+        query.set(q.data());
+        double exact = 0, size = 0;
+        for (int i = 0; i < HEAD_DIM; ++i) {
+            exact += double(stored[i]) * q[i];
+            size += std::fabs(double(stored[i]) * q[i]);
+        }
+        worst_dot = std::max(worst_dot, std::fabs(dot_row4(row, query) - exact) / size);
+        float out[HEAD_DIM];
+        for (float& f : out) f = 1;
+        add_row4(row, 0.25f, out);
+        for (int i = 0; i < HEAD_DIM; ++i)
+            worst_add = std::max(worst_add, (double) std::fabs(out[i] - (1 + 0.25f * stored[i])));
+    }
+    CHECK(worst_dot < 1e-5);
+    CHECK(worst_add < 1e-5);
+}
+
+// a Q4_0 cache: rows of 288 bytes, the engine reads them itself, and it is half the memory of Q8_0
+TEST(q4_cache_lies_and_writes_as_q4_0) {
+    KvCache c;
+    c.q4 = true;
+    c.allocate(64);
+    CHECK(c.row_bytes() == 288 && c.head_bytes() == 144);
+    CHECK(c.key(0, 1, 0) - c.key(0, 0, 0) == 144 && c.key(0, 0, 1) - c.key(0, 0, 0) == 288);
+    const auto x = normal(HEAD_DIM, 8), y = normal(HEAD_DIM, 9);
+    c.write(2, 1, 5, x.data(), y.data());
+    uint8_t want[ATTEND4_BYTES], wantv[ATTEND4_BYTES];
+    q40(x.data(), want, HEAD_DIM);
+    q40(y.data(), wantv, HEAD_DIM);
+    CHECK(!memcmp(c.key(2, 1, 5), want, sizeof want));
+    CHECK(!memcmp(c.value(2, 1, 5), wantv, sizeof wantv));
+    float k[HEAD_DIM], v[HEAD_DIM], expect[HEAD_DIM];
+    c.read(2, 1, 5, false, k);
+    c.read(2, 1, 5, true, v);
+    row4_to_float(want, expect);
+    CHECK(!memcmp(k, expect, sizeof k));
+    row4_to_float(wantv, expect);
+    CHECK(!memcmp(v, expect, sizeof v));
 }

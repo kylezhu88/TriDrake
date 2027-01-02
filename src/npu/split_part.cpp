@@ -2,6 +2,9 @@
 #include "accel/reader.h"
 #include "base/options.h"
 #include <algorithm>
+#include <cstdio>
+#define NOMINMAX
+#include <windows.h>
 #include <semaphore>
 #include <thread>
 
@@ -13,10 +16,39 @@ int SplitPart::piece() {
 }
 
 std::unique_ptr<LayerGraph> SplitPart::make_graph() {
-    return make_npu_graph(piece());
+    // here and not with the first batch: the engine is handed the cache right after open(), before the first batch
+    if (gpu_attention && !gpu)
+        if (const char* s = open_gpu()) gpu_error = s;
+    auto made = make_npu_graph(piece());
+    if (gpu) npu->gpu = gpu.get();
+    return made;
+}
+
+// The GPU's attention opens with the first batch: its cache is as long as the NPU's state.
+const char* SplitPart::open_gpu() {
+    if (gpu) return nullptr;
+    auto made = std::make_unique<GpuAttn>();
+    // Q4_0 keys and values when Q8_0 would not fit in what is free: the cache is in ordinary memory too
+    const size_t q8 = size_t(state.rows) * 2 * N_SPARSE * ggml_row_size(GGML_TYPE_Q8_0, N_KV_HEAD * HEAD_DIM);
+    MEMORYSTATUSEX mem{sizeof(mem)};
+    GlobalMemoryStatusEx(&mem);
+    const bool tight = gpu_attn_q4 || q8 + (size_t(3) << 30) > mem.ullAvailPhys; // keep 3 GiB free
+    if (const char* s = made->open(*model, state.rows, state.most, tight ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0)) return s;
+    gpu = std::move(made);
+    // The cache lies in the GPU's memory, which the CPU sees too: the reader's state points at those tensors, so the
+    // writer and hand_over() find keys, values and index where they expect them (accel/graph_reader.cpp).
+    DeviceState& held = gpu->cache_state();
+    for (int a = 0; a < N_SPARSE; ++a) {
+        state.keys[a] = held.keys[a];
+        state.values[a] = held.values[a];
+        state.index[a] = held.index[a];
+        state.index_raw[a] = held.index_raw[a];
+    }
+    return nullptr;
 }
 
 const char* SplitPart::take_working_memory() {
+    if (!gpu_error.empty()) return gpu_error.c_str();
     for (LayerGraph::Piece& p : pieces)
         if (const char* s = p.allocate(backend, piece())) return s;
     return NpuPart::take_working_memory();
@@ -24,6 +56,7 @@ const char* SplitPart::take_working_memory() {
 
 bool SplitPart::before_close() {
     for (LayerGraph::Piece& p : pieces) p.release();
+    gpu.reset();
     return true;
 }
 
@@ -32,6 +65,10 @@ const char* SplitPart::run(LayerGraph::Batch b, const Results& r) {
     constexpr int ALONE = 128;
     Session::Use use(*session);
     if (!experts && !graph->trial) return "nobody computes the experts";
+    if (gpu_attention) {
+        if (const char* s = open_gpu()) return s;
+        npu->gpu = gpu.get();
+    }
     if (b.streams || b.out || b.taps) return "this reader has no separate layers";
     const LayerGraph::Batch whole = b;
     if (whole.logits) r.logits->clear();

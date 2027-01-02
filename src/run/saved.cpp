@@ -54,8 +54,8 @@ std::vector<Part> parts(Engine& e, int tokens) {
     const size_t n = size_t(tokens);
     std::vector<Part> v;
     for (int a = 0; a < N_SPARSE; ++a) {
-        v.push_back({e.cache.key(a, 0, 0), n * KvCache::ROW_BYTES});
-        v.push_back({e.cache.value(a, 0, 0), n * KvCache::ROW_BYTES});
+        v.push_back({e.cache.key(a, 0, 0), n * e.cache.row_bytes()});
+        v.push_back({e.cache.value(a, 0, 0), n * e.cache.row_bytes()});
         v.push_back(
             {e.index_pool + size_t(a) * (e.ctx / BLOCK + 1) * Engine::DIM, n / BLOCK * Engine::DIM * sizeof(f16)});
     }

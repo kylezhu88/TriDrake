@@ -1,0 +1,180 @@
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gmem.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gmem.cl
+index bc2381a..7de46fc 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_gmem.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_gmem.cl
+@@ -88,6 +88,20 @@ inline float4 q8_four(global const uchar * row, int four) {
+ }
+ #define K_FOUR(cell, four) q8_four(k + hk*k_nb2 + (cell)*k_nb1, four)
+ #define V_FOUR(cell, four) q8_four(v + hk*v_nb2 + (cell)*v_nb1, four)
++#elif defined(KV4)
++#define KV_ARG(x) global const uchar * x
++// Q4_0: a half scale, then 16 bytes of nibbles; values 0..15 in the low nibbles, 16..31 in the high ones
++inline float4 q4_four(global const uchar * row, int four) {
++    const int j = (four%8)*4;
++    row += four/8*18;
++    const float d = (float) vload_half(0, (global const half *) row);
++    const uchar4 q = vload4(0, row + 2 + (j & 15));
++    const float4 v = j < 16 ? (float4)(q.x & 15, q.y & 15, q.z & 15, q.w & 15)
++                            : (float4)(q.x >> 4, q.y >> 4, q.z >> 4, q.w >> 4);
++    return (v - 8.0f)*d;
++}
++#define K_FOUR(cell, four) q4_four(k + hk*k_nb2 + (cell)*k_nb1, four)
++#define V_FOUR(cell, four) q4_four(v + hk*v_nb2 + (cell)*v_nb1, four)
+ #else
+ #define KV_ARG(x) read_only image1d_buffer_t x
+ #define K_FOUR(cell, four) read_imagef(k, hk*k_nb2 + (four) + (cell)*k_nb1)
+diff --git a/ggml/src/ggml-opencl/ops/flash_attn_gmem.cpp b/ggml/src/ggml-opencl/ops/flash_attn_gmem.cpp
+index b4b8340..00f1148 100644
+--- a/ggml/src/ggml-opencl/ops/flash_attn_gmem.cpp
++++ b/ggml/src/ggml-opencl/ops/flash_attn_gmem.cpp
+@@ -40,6 +40,11 @@ static bool ggml_cl_fa_gmem_is_q8(const ggml_tensor * k, const ggml_tensor * v)
+     return k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && !ggml_cl_is_q8_0_soa(k) && !ggml_cl_is_q8_0_soa(v);
+ }
+ 
++// Q4_0 keys and values, one buffer, blocks of 18 bytes (a half scale and 16 bytes of nibbles)
++static bool ggml_cl_fa_gmem_is_q4(const ggml_tensor * k, const ggml_tensor * v) {
++    return k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
++}
++
+ // What does not change between the calls of a layer: device, types, head sizes and parameters.
+ static bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst) {
+     // off by default, GGML_OPENCL_FA_GMEM=1 turns it on
+@@ -65,7 +70,7 @@ static bool ggml_cl_fa_gmem_supports(const ggml_backend_opencl_context * backend
+     const ggml_tensor * mask = dst->src[3];
+ 
+     const bool f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+-    if (q->type != GGML_TYPE_F32 || (!f16 && !ggml_cl_fa_gmem_is_q8(k, v)) || dst->type != GGML_TYPE_F32) {
++    if (q->type != GGML_TYPE_F32 || (!f16 && !ggml_cl_fa_gmem_is_q8(k, v) && !ggml_cl_fa_gmem_is_q4(k, v)) || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+     // each stream of Q has its own stream of K and V, and of the mask unless there is one mask for all
+@@ -129,8 +134,8 @@ static cl_kernel ggml_cl_fa_gmem_build(ggml_backend_opencl_context * backend_ctx
+     return kernel;
+ }
+ 
+-static cl_kernel ggml_cl_fa_gmem_get_kernel(ggml_backend_opencl_context * backend_ctx, int dk, int dv, int gqa, bool picks, bool q8) {
+-    const std::tuple<int, int, int, bool, bool> key = {dk, dv, gqa, picks, q8};
++static cl_kernel ggml_cl_fa_gmem_get_kernel(ggml_backend_opencl_context * backend_ctx, int dk, int dv, int gqa, bool picks, int kv) {
++    const std::tuple<int, int, int, bool, int> key = {dk, dv, gqa, picks, kv};
+     auto & kernels = backend_ctx->fa.gmem_kernels;
+     const auto it = kernels.find(key);
+     if (it != kernels.end()) {
+@@ -146,7 +151,7 @@ static cl_kernel ggml_cl_fa_gmem_get_kernel(ggml_backend_opencl_context * backen
+     const std::string defines =
+         " -DDK=" + std::to_string(dk) + " -DDV=" + std::to_string(dv) + " -DGQA=" + std::to_string(gqa) +
+         " -DROWS=" + std::to_string(FA_GMEM_ROWS) + " -DNSG=" + std::to_string(FA_GMEM_NSG) +
+-        " -DSLOT=" + std::to_string(ggml_cl_fa_gmem_slot_words(dk, dv)) + (picks ? " -DPICKS" : "") + (q8 ? " -DKV8" : "");
++        " -DSLOT=" + std::to_string(ggml_cl_fa_gmem_slot_words(dk, dv)) + (picks ? " -DPICKS" : "") + (kv == 1 ? " -DKV8" : kv == 2 ? " -DKV4" : "");
+     return kernels[key] = ggml_cl_fa_gmem_build(backend_ctx, kernel_src, "kernel_flash_attn_gmem", defines, FA_GMEM_NSG*64);
+ }
+ 
+@@ -210,7 +215,7 @@ static bool ggml_cl_fa_gmem_create_image(ggml_backend_opencl_context * backend_c
+     const size_t size = ggml_row_size(t->type, t->ne[0]) + (t->ne[1] - 1)*t->nb[1] + (t->ne[2] - 1)*t->nb[2];
+     cl_buffer_region region = { (size_t) (extra->offset + t->view_offs + s*t->nb[3]), size };
+     const size_t width = region.size/8;
+-    const bool q8 = t->type == GGML_TYPE_Q8_0;
++    const bool q8 = t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0; // raw bytes, no image
+     if (q8 ? size > INT_MAX : width > backend_ctx->image_max_buffer_size || width > INT_MAX) {
+         return false;
+     }
+@@ -256,7 +261,7 @@ static int ggml_cl_fa_gmem_set_args(ggml_backend_opencl_context * backend_ctx, c
+     const cl_ulong off_d = extra_d->offset + dst->view_offs + s*dst->nb[3];
+     const cl_ulong nb1_m = mask ? mask->nb[1] : 0;
+ 
+-    const int unit  = k->type == GGML_TYPE_Q8_0 ? 1 : 8;
++    const int unit  = (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) ? 1 : 8;
+     const int k_nb1 = k->nb[1]/unit;
+     const int k_nb2 = k->nb[2]/unit;
+     const int v_nb1 = v->nb[1]/unit;
+@@ -528,13 +533,14 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
+     const int64_t dv  = v->ne[0];
+     const int64_t gqa = q->ne[2]/k->ne[2];
+     const int64_t rows_kv = q->ne[1]*gqa;
+-    const bool q8 = k->type == GGML_TYPE_Q8_0;
++    const int  kv = k->type == GGML_TYPE_Q8_0 ? 1 : k->type == GGML_TYPE_Q4_0 ? 2 : 0;
++    const bool q8 = kv != 0;
+ 
+     // Build all kernels before the size checks, so that the small warmup batch builds them.
+     const int unit = q8 ? 32 : 4;
+-    cl_kernel prefill = dk <= 512 && dk % unit == 0 && dv % MAX(unit, 8) == 0 ? ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, false, q8) : nullptr;
++    cl_kernel prefill = dk <= 512 && dk % unit == 0 && dv % MAX(unit, 8) == 0 ? ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, false, kv) : nullptr;
+     bool use_picks = prefill != nullptr && ggml_get_op_params_i32(dst, 4) > 0 && ggml_cl_fa_picks_ensure_kernels(backend_ctx) &&
+-                     ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, true, q8) != nullptr;
++                     ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, true, kv) != nullptr;
+     cl_kernel decode  = nullptr;
+     if (!q8 && ggml_cl_fa_gmem_is_pow2_dim(dk) && ggml_cl_fa_gmem_is_pow2_dim(dv)) {
+         cl_kernel rows2 = ggml_cl_fa_gmem_get_decode_kernel(backend_ctx, dk, dv, 2);
+@@ -587,7 +593,7 @@ bool ggml_cl_flash_attn_gmem(ggml_backend_t backend, const ggml_tensor * q, cons
+     }
+     int picks_cap = 0;
+     if (ok && !use_decode && use_picks) {
+-        prefill   = ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, true, q8);
++        prefill   = ggml_cl_fa_gmem_get_kernel(backend_ctx, dk, dv, gqa, true, kv);
+         picks_cap = ggml_cl_fa_picks_list(backend_ctx, dst);
+     }
+     const int which = q8 ? 1 : 0;
+diff --git a/ggml/src/ggml-opencl/cl-common.h b/ggml/src/ggml-opencl/cl-common.h
+index 5af046a..1369922 100644
+--- a/ggml/src/ggml-opencl/cl-common.h
++++ b/ggml/src/ggml-opencl/cl-common.h
+@@ -506,12 +506,8 @@ struct ggml_opencl_fa_kernels {
+     cl_kernel kernel_fa_q8_rows_f32 = nullptr;
+     cl_kernel kernel_mul_mm_q8_kq_p8 = nullptr;
+     cl_kernel kernel_mul_mm_q8_kq_p8_dk512 = nullptr;
+-    // sparse FA (n_kv_max): compact the visible cells, gather them into dense K/V/mask
+-    bool sparse_kernels_attempted = false;
+-    cl_kernel kernel_flash_attn_sparse_compact = nullptr;
+-    cl_kernel kernel_flash_attn_sparse_gather = nullptr;
+     // prefill in on-chip global memory, key is (dk, dv, gqa, over a list of the cells that a group of queries sees, cache in Q8_0)
+-    std::map<std::tuple<int, int, int, bool, bool>, cl_kernel> gmem_kernels;
++    std::map<std::tuple<int, int, int, bool, int>, cl_kernel> gmem_kernels;
+     // the same for a few query rows, key is (dk, dv, rows per job)
+     std::map<std::tuple<int, int, int>, cl_kernel> gmem_decode_kernels;
+     ggml_cl_buffer gmem;
+@@ -607,10 +603,6 @@ struct ggml_backend_opencl_context {
+     bool fp16_support;
+     bool has_vector_subgroup_broadcast;
+     bool has_khr_subgroup_shuffle = false;
+-    // Some Adreno compilers fail (build error -6, or a crash) on a program that defines any kernel
+-    // after one that calls a subgroup builtin (sub_group_reduce_*, _scan_*, _shuffle_*). Such a
+-    // device gets one program per kernel (see cl_create_kernel_for).
+-    bool split_kernel_programs = false;
+     bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
+     bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
+     // The dp4a MoE GEMM paths (and the load-time layouts they read) gate on the
+@@ -677,8 +669,6 @@ struct ggml_backend_opencl_context {
+ 
+     // prealloc buffer for transposing activations
+     ggml_cl_buffer prealloc_act_trans;
+-    // sparse FA: count + idx[cap] + K/V/mask gathered over cap cells
+-    ggml_cl_buffer prealloc_flash_attn_sparse;
+     // q8_1-quantized reordered MoE activations for the dp4a prefill GEMM.
+     ggml_cl_buffer prealloc_moe_qa;   // int8 quants  [tok_slots * ne00]
+     ggml_cl_buffer prealloc_moe_da;   // per-block d  [tok_slots * ne00/32] (half)
+@@ -1037,7 +1027,6 @@ struct ggml_backend_opencl_context {
+                 fill.kernel_fill_f16,
+                 xielu.kernel_xielu_f32,
+                 xielu.kernel_xielu_f16,
+-                relu.kernel_leaky_relu,
+                 fa.kernel_mul_mm_f16_f32_kq_p8,
+                 fa.kernel_mul_mm_q8_f32_kqv,
+                 fa.kernel_fa_p8_fixup,
+@@ -2644,18 +2633,6 @@ cl_program build_program_from_source_ex(
+ cl_program build_program_from_source(
+         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+         const std::string & compile_opts, bool fatal = true);
+-// Creates kernel `name` from `kernel_src`. Normally the file is built once into `shared` (on first
+-// use; the caller releases it). Where a program may hold only one kernel (split_kernel_programs),
+-// the kernel is built alone with -DGGML_CL_ONLY=<idx>, idx being its guard in the .cl source, and
+-// that program is released once the kernel holds it.
+-cl_kernel cl_create_kernel_for(
+-        ggml_backend_opencl_context * backend_ctx, const std::string & kernel_src,
+-        const std::string & compile_opts, cl_program & shared, int idx,
+-        const char * name, cl_int * err);
+-cl_program build_program_from_source_cached_ex(
+-        ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
+-        const std::string & compile_opts, bool fatal,
+-        const char * tag, cl_command_queue retry_queue);
+ cl_program build_program_from_binary(
+         cl_context ctx, cl_device_id dev, const char * program_buffer,
+         const std::string & compile_opts, size_t bin_size = 0);

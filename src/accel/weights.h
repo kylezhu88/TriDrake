@@ -20,6 +20,8 @@ public:
     // These return an error text, or nullptr.
     // load: copies layers [from, to) and, if asked, the output head. The NPU may borrow the tiles of layers before `lent`.
     const char* load(const Model& M, const Device& device, int from, int to, bool head, int lent = 0);
+    // load_attention: only what a sparse layer's attention needs (attn_* and indexer.*), for the GPU (gpu/attn.h).
+    const char* load_attention(const Model& M, const Device& device, int layer);
     // borrow: layers [from, to), with those tiles from their owner. The device gets copies of the other weights, which it may lay out its own way.
     const char* borrow(const Model& M, const Device& device, const DeviceWeights& owner, int from, int to);
     void give_back(int from, int to = N_LAYER); // layers [from, to); the output head stays

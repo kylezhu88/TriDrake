@@ -30,9 +30,9 @@ HostOptions HostOptions::from_env() {
     return o;
 }
 
-// keys, values and index of a token in all layers
-static double cache_gb(int context) {
-    return round_context(context) * 11.5e3 / 1e9;
+// keys, values and index of a token in all layers; with --gpu-attn Q4_0 keys and values when Q8_0 would not fit
+static double cache_gb(int context, bool gpu_attn = false) {
+    return round_context(context) * (gpu_attn ? 6.4e3 : 11.5e3) / 1e9;
 }
 
 // What stays free when the cache grows. A little less than at the start (room.cpp), so that a small step does not cost the NPU a layer at once.
@@ -44,7 +44,7 @@ static bool enough_memory(const HostOptions& o, const Model& M) {
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof m;
     GlobalMemoryStatusEx(&m);
-    const double need = (M.shared_gb() + 1.6 + cache_gb(o.context)) * 1e9 / 1073741824.,
+    const double need = (M.shared_gb() + 1.6 + cache_gb(o.context, o.gpu_attention)) * 1e9 / 1073741824.,
                  have = m.ullAvailPhys / 1073741824.;
     if (have >= need) return true;
     fprintf(stderr, "%.1f GiB of memory are free, %.1f are needed. Close other programs or choose a smaller context.\n",
@@ -66,7 +66,7 @@ static std::unique_ptr<Reader> make_reader(HostOptions::Read read, const HostOpt
         parts.push_back(std::make_unique<NpuPart>());
         return std::make_unique<GraphReader>("NPU", Reader::Cost{380, 1.4}, std::move(parts));
     case HostOptions::ON_NPU_AND_CPU:
-        parts.push_back(std::make_unique<SplitPart>());
+        parts.push_back(std::make_unique<SplitPart>(o.gpu_attention, o.gpu_attn_q4));
         return std::make_unique<GraphReader>("NPU and CPU", Reader::Cost{400, 1.2}, std::move(parts));
     case HostOptions::ON_GPU:
         parts.push_back(std::make_unique<GpuPart>(0, GpuPart::MAX_TOKENS, o.gpu_writes));
@@ -103,7 +103,7 @@ bool Host::open_reader(const HostOptions& o) {
     }
     const double both_gb = room_for_model(room.limit, true), alone_gb = room_for_model(room.limit, false);
     HostOptions::Read read = o.read;
-    double gb = M.shared_gb() + cache_gb(o.context);
+    double gb = M.shared_gb() + cache_gb(o.context, o.gpu_attention);
     if ((read == HostOptions::ON_NPU || read == HostOptions::ON_BOTH) && gb > alone_gb && o.own_graph) {
         fprintf(
             stderr,
@@ -144,7 +144,7 @@ bool Host::open_reader(const HostOptions& o) {
             break;
         }
     }
-    if (read == HostOptions::ON_NPU_AND_CPU) gb = M.shared_gb(0, N_LAYER, false) + cache_gb(o.context);
+    if (read == HostOptions::ON_NPU_AND_CPU) gb = M.shared_gb(0, N_LAYER, false) + cache_gb(o.context, o.gpu_attention);
     encoder_fits = gb + ENCODER_GB <= alone_gb; // both_gb leaves enough room in any case
     if (read != HostOptions::CPU_ONLY && gb > alone_gb) {
         fprintf(stderr,
@@ -152,6 +152,7 @@ bool Host::open_reader(const HostOptions& o) {
                 alone_gb);
         read = HostOptions::CPU_ONLY;
         if (!o.reader_optional) return false;
+        if (o.gpu_attention) fputs("--gpu-attn needs the NPU and CPU reader: the GPU does not compute the attention\n", stderr);
     }
     npu_layers = o.npu_layers ? std::min(o.npu_layers, N_LAYER - 1) : BEST_SPLIT;
     if (read == HostOptions::ON_BOTH && o.gpu_writes) {

@@ -166,3 +166,18 @@ TEST(the_check_reports_a_file_that_cannot_be_read) {
     f.no_rows = true;
     CHECK(wrong(f, "An answer ended too early"));
 }
+
+// with --gpu-attn the GPU computes the sparse layers' attention inside the reader: it counts as tested, and the report says so
+TEST(a_gpu_that_computes_the_sparse_attention_counts_as_tested) {
+    Findings f;
+    f.reads = f.read_started = f.read_finished = NPU;
+    f.cpu = numbers();
+    f.after_reader = numbers(0.4);
+    f.gpu_attention = true;
+    const Verdict v = judge(f);
+    CHECK(!v.wrong && says(v, "Everything works.\n") && !says(v, "Not tested"));
+    CHECK(says(v, "The GPU computed the attention of the sparse layers while the NPU and CPU read\n"));
+    f.gpu_attention = false;
+    const Verdict w = judge(f);
+    CHECK(!w.wrong && says(w, "Not tested: the GPU."));
+}

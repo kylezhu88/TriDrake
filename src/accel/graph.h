@@ -82,6 +82,11 @@ public:
 
     // the next layer, up to its routed experts, after those of the layer before. Errors as with run()
     const char* advance(Piece& p);
+
+    // One sparse layer's attention alone, for tokens [at, at + tokens): the mixed stream of the layer comes in
+    // ([tokens][N_EMBD]) and its output goes out. For a processor that computes the attention for another one (gpu/attn.h).
+    const char* attention_only(int l, const float* mixed, int tokens, int at, const std::shared_ptr<const Positions>& there,
+                               float* out);
     // results of the last run: [logits][N_VOCAB]; tokens [first, first + rows) of the k-th set of features
     void logits(float* out) const;
     void features(int k, int first, int rows, float* out) const;
@@ -132,6 +137,13 @@ protected:
 
     virtual ggml_tensor* attend(ggml_tensor* queries, ggml_tensor* mask, int l, int first); // [heads x 256, n - first]
 
+    // A sparse layer whose attention is computed elsewhere: the graph is cut here, the mixed stream is handed over,
+    // and the result is a tensor of the next graph. nullptr: attention() does it in this graph.
+    virtual ggml_tensor* elsewhere(Mix& m, ggml_tensor*& streams, int l, int first) {
+        (void) m; (void) streams; (void) l; (void) first;
+        return nullptr;
+    }
+
     // for measure(): where batches end that can need the most working memory, and what is done instead of collect()
     virtual std::vector<int> largest() const { return {S.rows}; }
 
@@ -144,6 +156,7 @@ protected:
     // ---- for them
 
     bool finish(); // checks the graph, runs it and keeps the results
+    bool is_measuring() const { return measuring; } // the graph only measures, nothing runs
     ggml_tensor* input(ggml_type type, int64_t a, int64_t b, const void* data);
 
     template <class T> ggml_tensor* input(ggml_type type, int64_t a, int64_t b, const std::vector<T>& data) {

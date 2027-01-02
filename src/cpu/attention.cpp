@@ -159,8 +159,11 @@ void Engine::attention(Me& me, int l) {
             w.resize((m + 3) & ~3);
             float mx = -INFINITY;
             const uint8_t *keys = cache.key(a, g, 0), *values = cache.value(a, g, 0);
+            const size_t row = cache.row_bytes();
+            const bool q4 = cache.q4;
             for (int j = 0; j < m; ++j) {
-                w[j] = dot_row8(keys + size_t(id[j]) * KvCache::ROW_BYTES, query) * (1.f / 16);
+                w[j] = (q4 ? dot_row4(keys + size_t(id[j]) * row, query) : dot_row8(keys + size_t(id[j]) * row, query)) *
+                       (1.f / 16);
                 mx = std::max(mx, w[j]);
             }
             for (int j = m; j < (int) w.size(); ++j) w[j] = -INFINITY;
@@ -172,7 +175,10 @@ void Engine::attention(Me& me, int l) {
             }
             const float iz = 1.f / vaddvq_f32(z);
             float o[HEAD_DIM] = {};
-            for (int j = 0; j < m; ++j) add_row8(values + size_t(id[j]) * KvCache::ROW_BYTES, w[j] * iz, o);
+            for (int j = 0; j < m; ++j) {
+                if (q4) add_row4(values + size_t(id[j]) * row, w[j] * iz, o);
+                else add_row8(values + size_t(id[j]) * row, w[j] * iz, o);
+            }
             for (int i = 0; i < HEAD_DIM; i += 4)
                 vst1q_f32(o + i, vmulq_f32(vld1q_f32(o + i), vsigmoid(vld1q_f32(gate + i))));
             q80(o, out_q80 + r * 34 * 128 + h * 8 * 34, HEAD_DIM);

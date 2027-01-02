@@ -40,8 +40,8 @@ bool DeviceState::add_cache(const Device& device, const int* sparse, int count, 
                             Part& made) {
     ggml_context* c = room_for_tensors();
     for (int k = 0; k < count; ++k) {
-        keys[sparse[k]] = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, WIDE, n);
-        values[sparse[k]] = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, WIDE, n);
+        keys[sparse[k]] = ggml_new_tensor_2d(c, cache_type, WIDE, n);
+        values[sparse[k]] = ggml_new_tensor_2d(c, cache_type, WIDE, n);
     }
     const Lendable x = lend ? lendable(c, INT_MAX, device.memory)
                             : Lendable{ggml_backend_alloc_ctx_tensors_from_buft(c, device.memory)};
@@ -61,7 +61,7 @@ const char* DeviceState::add(const Device& device, int n, int batch, int first, 
     std::vector<int> sparse; // which of the sparse layers are ours
     for (int l = first; l < end; ++l) {
         if (is_sparse(l)) {
-            sparse.push_back(l / 4);
+            if (!no_cache) sparse.push_back(l / 4);
             continue;
         }
         delta[l] = ggml_new_tensor_3d(c, GGML_TYPE_F32, DIM, DIM, HEADS);
@@ -72,8 +72,8 @@ const char* DeviceState::add(const Device& device, int n, int batch, int first, 
         index[a] = ggml_new_tensor_2d(c, GGML_TYPE_F16, DIM, most / BLOCK);
         index_raw[a] = ggml_new_tensor_2d(c, GGML_TYPE_F32, DIM, BLOCK);
         if (apart) continue;
-        keys[a] = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, WIDE, n);
-        values[a] = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, WIDE, n);
+        keys[a] = ggml_new_tensor_2d(c, cache_type, WIDE, n);
+        values[a] = ggml_new_tensor_2d(c, cache_type, WIDE, n);
     }
     if (batch) add_fresh(c, batch);
     const Lendable made = lend ? lendable(c, INT_MAX, device.memory)
@@ -84,7 +84,7 @@ const char* DeviceState::add(const Device& device, int n, int batch, int first, 
     bytes += ggml_backend_buffer_get_size(made.buffer);
     if (!apart) return nullptr;
     // a buffer may have 3.2 GB at most, and the library has room for 64 of them, of which the weights take 41
-    const size_t layer = 2 * size_t(n) * ggml_row_size(GGML_TYPE_Q8_0, WIDE);
+    const size_t layer = 2 * size_t(n) * ggml_row_size(cache_type, WIDE);
     const int each = grows ? 1 : std::max(1, int((size_t(5) << 29) / layer));
     for (size_t i = 0; i < sparse.size(); i += each) {
         Part x;
@@ -100,7 +100,7 @@ const char* DeviceState::add(const Device& device, int n, int batch, int first, 
 const char* DeviceState::resize(const Device& device, int n) {
     if (n == rows) return nullptr;
     if (n > most) return "the cache cannot grow that far";
-    const size_t row = ggml_row_size(GGML_TYPE_Q8_0, WIDE), keep = std::min(n, rows) * row, all = n * row;
+    const size_t row = ggml_row_size(cache_type, WIDE), keep = std::min(n, rows) * row, all = n * row;
     if (n < rows) rows = n;
     int layer = 0;
     for (Part& p : parts) { // layer by layer, so that little is there twice

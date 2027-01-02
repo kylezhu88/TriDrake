@@ -18,6 +18,7 @@ struct Findings {
     int gpu_failures = 0;           // so often the CPU had to go on in the GPU's place
     int draft_failures = 0;         // the same for the draft model
     bool no_rows = false;           // an answer ended early (Generated::failed)
+    bool gpu_attention = false;     // the GPU computed the attention of the sparse layers within the NPU-and-CPU reader
 
     // How much every token of one text surprises the model, in nats. The CPU has read what comes before it, or the reader has. Then the CPU computes these
     // tokens, or the GPU as if it wrote them.

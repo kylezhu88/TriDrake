@@ -17,7 +17,7 @@ static std::vector<float> cache_rows(const Engine& e, bool values, int n) {
     for (int a = 0; a < N_SPARSE; ++a)
         for (int p = 0; p < n; ++p)
             for (int g = 0; g < N_KV_HEAD; ++g, o += HEAD_DIM)
-                row8_to_float(values ? e.cache.value(a, g, p) : e.cache.key(a, g, p), o);
+                e.cache.read(a, g, p, values, o);
     return x;
 }
 

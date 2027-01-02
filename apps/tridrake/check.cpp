@@ -154,6 +154,7 @@ int check(Host& host, const Tokenizer& tok, const HostOptions& o, const std::ato
     f.reads = devices(asked);
     f.writes = o.gpu_writes ? f.reads & Findings::GPU : 0;
     f.left_out = devices(o.read) & ~devices(planned);
+    f.gpu_attention = o.gpu_attention && planned == HostOptions::ON_NPU_AND_CPU;
     if (planned != HostOptions::CPU_ONLY) {
         Reader* const r = host.with_reader ? host.reader.get() : nullptr;
         if (!r || !r->wait()) {

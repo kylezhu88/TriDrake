@@ -32,6 +32,9 @@ struct DeviceState {
 
     bool outside() const { return fresh_keys; }
 
+    // no_cache: keys, values and index stay nullptr; another processor holds them (gpu/attn.h). Set before allocate().
+    bool no_cache = false;
+
     void store(int sparse_layer, int pos, int n);
     void release();
     void abandon(); // forgets the memory without giving it back
@@ -45,7 +48,8 @@ struct DeviceState {
     ggml_tensor* delta[N_LAYER] = {};                         // DeltaNet matrices [DIM, DIM, HEADS]
     ggml_tensor* conv[N_LAYER] = {};                          // inputs of the convolution, last 3 tokens: [3, CONV]
     ggml_tensor* ngram = nullptr;                             // the same for the n-gram layer: [9, CONV]
-    ggml_tensor *keys[N_SPARSE] = {}, *values[N_SPARSE] = {}; // Q8_0 [heads x 256, rows], as KvCache wants it
+    ggml_type cache_type = GGML_TYPE_Q8_0; // Q8_0 or Q4_0: what keys and values are made of
+    ggml_tensor *keys[N_SPARSE] = {}, *values[N_SPARSE] = {}; // [heads x 256, rows]; Q8_0 as KvCache wants it
     ggml_tensor *fresh_keys = nullptr,
                 *fresh_values = nullptr;   // [heads x 256, batch], used by one layer after the other
     ggml_tensor* index[N_SPARSE] = {};     // index keys of finished blocks, fp16 [DIM, rows / BLOCK]

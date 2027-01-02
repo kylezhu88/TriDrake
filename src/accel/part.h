@@ -88,6 +88,9 @@ public:
     size_t buffers = 0;  // bytes of cache and working memory, after bring_up()
     double spent_ms = 0; // on all batches since bring_up(), or since somebody set it to zero
 
+    // the cache lies where the engine can use it in place (Q8_0 or Q4_0): the GPU's memory, or outside the NPU's window
+    virtual bool cache_lendable() const { return state.outside(); }
+
 protected:
     // ---- what the versions decide
 
@@ -95,6 +98,7 @@ protected:
     virtual const char* missing() = 0; // the error if there is no device
 
     virtual int fresh_rows(int /*rows*/) { return 0; } // see DeviceState::allocate
+
 
     virtual std::unique_ptr<LayerGraph> make_graph() = 0;
 

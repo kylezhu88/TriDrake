@@ -1,0 +1,229 @@
+diff --git a/ggml/src/ggml-opencl/kernels/lightning_indexer_perkey.cl b/ggml/src/ggml-opencl/kernels/lightning_indexer_perkey.cl
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/lightning_indexer_perkey.cl
+@@ -0,0 +1,118 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++
++// One work-item per key for decode-sized batches (head_size 128): 64 keys per work-group, q for the token
++// cached in local memory, the key read once in 16-byte half8 loads, one pass over four heads, fp32
++// accumulation. TriDrake: kernel_lightning_indexer_perkey, see ops/lightning_indexer.cpp.
++// One work-item per key (head_size == 128): 64 keys per work-group, q for the token cached in local
++// memory, the key read once in 16-byte chunks, fp32 accumulation. No shuffles, no barriers per head.
++kernel void kernel_lightning_indexer_perkey(
++        global const char * q,
++        ulong offset_q,
++        global const char * k,
++        ulong offset_k,
++        global const char * w,
++        ulong offset_w,
++        global const char * mask,
++        ulong offset_m,
++        global float * dst,
++        ulong offset_d,
++        int head_size,
++        int n_heads,
++        int n_tokens,
++        int n_keys,
++        int n_masks,
++        int type_k,
++        ulong nbq1,
++        ulong nbq2,
++        ulong nbq3,
++        ulong nbk2,
++        ulong nbk3,
++        ulong nbw1,
++        ulong nbw3,
++        ulong nbm1,
++        ulong nbm3,
++        local float * qloc
++) {
++    const int tid    = get_local_id(0);
++    const int lsz    = get_local_size(0);
++    const int key    = get_group_id(0) * lsz + tid;
++    const int token  = get_group_id(1);
++    const int stream = get_group_id(2);
++
++    // q for this token: n_heads * 128 floats, shared by every key in the group
++    const int qn = n_heads * 128;
++    global const float * qs = (global const float *) (q + offset_q + token*nbq2 + stream*nbq3);
++    const int qstride = (int) (nbq1 / sizeof(float));
++    for (int i = tid; i < qn; i += lsz) {
++        const int h = i >> 7;
++        qloc[i] = qs[h*qstride + (i & 127)];
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (key >= n_keys) {
++        return;
++    }
++
++    global const float * wrow = (global const float *) (w + offset_w + token*nbw1 + stream*nbw3);
++    dst = (global float *) ((global char *) dst + offset_d);
++
++    float score = 0.0f;
++
++    if (type_k == 0) {
++        global const float * kk = (global const float *) (k + offset_k + (ulong) key*nbk2 + stream*nbk3);
++        for (int h = 0; h < n_heads; ++h) {
++            local const float * qh = qloc + h*128;
++            float acc = 0.0f;
++            #pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const float4 a = vload4(0, kk + 8*j);
++                const float4 b = vload4(0, kk + 8*j + 4);
++                const float4 c = vload4(0, qh + 8*j);
++                const float4 d = vload4(0, qh + 8*j + 4);
++                acc += dot(a, c) + dot(b, d);
++            }
++            score = mad(fmax(acc, 0.0f), wrow[h], score);
++        }
++    } else if (n_heads == 4) {
++        // one pass over the key for all four heads: read and convert each chunk once
++        global const half * kk = (global const half *) (k + offset_k + (ulong) key*nbk2 + stream*nbk3);
++        local const float * q0 = qloc;
++        local const float * q1 = qloc + 128;
++        local const float * q2 = qloc + 256;
++        local const float * q3 = qloc + 384;
++        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int o = 8*j;
++            const half8  kv = vload8(0, kk + o);
++            const float4 lo = convert_float4(kv.lo);
++            const float4 hi = convert_float4(kv.hi);
++            a0 += dot(lo, vload4(0, q0 + o)) + dot(hi, vload4(0, q0 + o + 4));
++            a1 += dot(lo, vload4(0, q1 + o)) + dot(hi, vload4(0, q1 + o + 4));
++            a2 += dot(lo, vload4(0, q2 + o)) + dot(hi, vload4(0, q2 + o + 4));
++            a3 += dot(lo, vload4(0, q3 + o)) + dot(hi, vload4(0, q3 + o + 4));
++        }
++        score = mad(fmax(a0, 0.0f), wrow[0], score);
++        score = mad(fmax(a1, 0.0f), wrow[1], score);
++        score = mad(fmax(a2, 0.0f), wrow[2], score);
++        score = mad(fmax(a3, 0.0f), wrow[3], score);
++    } else {
++        global const half * kk = (global const half *) (k + offset_k + (ulong) key*nbk2 + stream*nbk3);
++        for (int h = 0; h < n_heads; ++h) {
++            local const float * qh = qloc + h*128;
++            float acc = 0.0f;
++            #pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                const float4 lo = convert_float4(vload4(0, kk + 8*j));
++                const float4 hi = convert_float4(vload4(0, kk + 8*j + 4));
++                const float4 c  = vload4(0, qh + 8*j);
++                const float4 d  = vload4(0, qh + 8*j + 4);
++                acc += dot(lo, c) + dot(hi, d);
++            }
++            score = mad(fmax(acc, 0.0f), wrow[h], score);
++        }
++    }
++
++    global const half * m = (global const half *) (mask + offset_m + token*nbm1 + (stream % n_masks)*nbm3);
++    dst[((ulong) stream*n_tokens + token)*n_keys + key] = score + (float) m[key];
++}
+diff --git a/ggml/src/ggml-opencl/ops.h b/ggml/src/ggml-opencl/ops.h
+--- a/ggml/src/ggml-opencl/ops.h
++++ b/ggml/src/ggml-opencl/ops.h
+@@ -241,6 +241,7 @@
+ 
+ struct ggml_opencl_lightning_indexer_kernels {
+     cl_kernel kernel_lightning_indexer;
++    cl_kernel kernel_lightning_indexer_perkey; // TriDrake: one key per work-item, decode
+ };
+ 
+ struct ggml_opencl_argsort_kernels {
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -251,6 +251,7 @@
+     top_k_mask
+     lightning_indexer
+     lightning_indexer_tile
++    lightning_indexer_perkey
+     gemm_q8_0_q8_1_dp4a_rows
+     gemm_tiles
+     tri
+diff --git a/ggml/src/ggml-opencl/ops/lightning_indexer.cpp b/ggml/src/ggml-opencl/ops/lightning_indexer.cpp
+--- a/ggml/src/ggml-opencl/ops/lightning_indexer.cpp
++++ b/ggml/src/ggml-opencl/ops/lightning_indexer.cpp
+@@ -52,6 +52,28 @@
+     return backend_ctx->lightning_indexer_tile[key] = kernel;
+ }
+ 
++// TriDrake: the decode kernel, one key per work-item, see lightning_indexer_perkey.cl. nullptr when it does not build.
++static cl_kernel ggml_cl_lightning_indexer_get_perkey_kernel(ggml_backend_opencl_context * backend_ctx) {
++    if (backend_ctx->lightning_indexer.kernel_lightning_indexer_perkey) return backend_ctx->lightning_indexer.kernel_lightning_indexer_perkey;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string kernel_src {
++        #include "lightning_indexer_perkey.cl.h"
++    };
++#else
++    const std::string kernel_src = read_file("lightning_indexer_perkey.cl");
++#endif
++    std::string opts = backend_ctx->kernel_compile_opts;
++    if (backend_ctx->adreno_use_large_buffer) opts += " -qcom-enable-large-buffer";
++    cl_kernel kernel = nullptr;
++    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts, /*fatal=*/false, "kernel_lightning_indexer_perkey");
++    if (prog != nullptr) {
++        cl_int err;
++        CL_CHECK((kernel = clCreateKernel(prog, "kernel_lightning_indexer_perkey", &err), err));
++        CL_CHECK(clReleaseProgram(prog));
++    }
++    return backend_ctx->lightning_indexer.kernel_lightning_indexer_perkey = kernel;
++}
++
+ void ggml_cl_lightning_indexer(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     cl_kernel kernel = backend_ctx->lightning_indexer.kernel_lightning_indexer;
+@@ -88,6 +110,51 @@
+     const cl_ulong nbw3 = src2->nb[3];
+     const cl_ulong nbm1 = src3->nb[1];
+     const cl_ulong nbm3 = src3->nb[3];
++
++    // TriDrake: decode (a few tokens) goes to the per-key kernel, one work-item per key with q in local
++    // memory; prefill keeps the tile kernel. GGML_OPENCL_INDEXER_PERKEY=0 turns it off.
++    static const bool use_perkey = [] {
++        const char * e = getenv("GGML_OPENCL_INDEXER_PERKEY");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (use_perkey && head_size == 128 && n_heads == 4 && n_tokens <= 4 && n_keys >= 64 &&
++        backend_ctx->fp16_support && backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E) {
++        cl_kernel perkey = ggml_cl_lightning_indexer_get_perkey_kernel(backend_ctx);
++        if (perkey != nullptr) {
++            int i = 0;
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_mem),   &extra0->data_device));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &offset0));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_mem),   &extra1->data_device));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &offset1));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_mem),   &extra2->data_device));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &offset2));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_mem),   &extra3->data_device));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &offset3));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_mem),   &extrad->data_device));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &offsetd));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &head_size));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &n_heads));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &n_tokens));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &n_keys));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &n_masks));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(int),      &type_k));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbq1));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbq2));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbq3));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbk2));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbk3));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbw1));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbw3));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbm1));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(cl_ulong), &nbm3));
++            CL_CHECK(clSetKernelArg(perkey, i++, sizeof(float) * (size_t) n_heads * head_size, nullptr));
++            const int keys_per_wg = 64;
++            size_t gws[] = { (size_t) CEIL_DIV(n_keys, keys_per_wg)*keys_per_wg, (size_t) n_tokens, (size_t) src0->ne[3] };
++            size_t lws[] = { (size_t) keys_per_wg, 1, 1 };
++            backend_ctx->enqueue_ndrange_kernel(perkey, 3, gws, lws, dst);
++            return;
++        }
++    }
+ 
+     // GGML_OPENCL_INDEXER_TILE=0 goes back to one token per workgroup
+     static const bool use_tile = [] {
